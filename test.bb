@@ -689,7 +689,7 @@
         (is (= {:threads {"t1" {:agent "infra" :number 1 :delivered "002.md" :holder "aaaa1111"}}
                 :sessions {"aaaa1111" {:agent "infra" :thread "t1" :number 1 :ours false :session-id "aaaa1111-full"
                                        :name "s-aaaa1111" :kind "interactive" :state "live"}}
-                :agents {} :land {} :postmaster {}}
+                :agents {} :land {} :postmaster {} :daemon {}}
                (r (mem) [:posted "t1" "aaaa1111" info])))
         (is (= {:session "aaaa1111" :file "002.md" :at now :status-updated-at 5}
                (get-in (r (mem) [:posted "t1" "aaaa1111" (assoc info :idle true :status-updated-at 5)]) [:threads "t1" :check]))
@@ -745,8 +745,10 @@
               "an interactive session has someone at it, and `claude attach` does not open it")
           (is (= now (get-in (r w [:needs-input "k" {}]) [:sessions "k" :alerted])) "the user was told"))))
     (testing "serve-memory: an older serve's state (its tabs under :repos) is nothing remembered"
-      (is (= {:threads {} :sessions {} :agents {} :land {} :postmaster {}} (core/serve-memory {:pid 1 :repos {"infra" {:pane 42}}})))
-      (is (= {:threads {} :sessions {} :agents {} :land {} :postmaster {}} (core/serve-memory {:threads [1] :sessions "x"}))))
+      (is (= {:threads {} :sessions {} :agents {} :land {} :postmaster {} :daemon {}} (core/serve-memory {:pid 1 :repos {"infra" {:pane 42}}})))
+      (is (= {:threads {} :sessions {} :agents {} :land {} :postmaster {} :daemon {}} (core/serve-memory {:threads [1] :sessions "x" :daemon 3})))
+      (is (= {:stale {:pid 7 :started 1 :login 2}} (:daemon (core/serve-memory {:daemon {:stale {:pid 7 :started 1 :login 2}}})))
+          "what serve remembers of the background daemon survives a restart"))
     (testing "oncall-view and thread-session: each agent's state and serve's sessions, in words"
       (let [v (fn [m & {:as more}] (first (core/oncall-view (merge {:now now :oncall {"infra" {:dir "/x/infra"}} :memory m :duty []} more))))
             later (+ now 60000)
@@ -1316,6 +1318,93 @@
     (is (= (str "/x/infra is a git repo with no commits, so a background session can't make its worktree there:"
                 " make a first commit, e.g. `git -C /x/infra commit --allow-empty -m \"🎉 init\"`.")
            (core/fix-text "infra" "/x/infra" :commit)))))
+
+(deftest serve-daemon
+  (let [now t0
+        minute 60000
+        d {:pid 69651 :started (- now (* 60 minute)) :login (- now (* 30 minute))}
+        stale (core/stale-daemon d)
+        start [:start "infra" "t1" "text" {}]
+        resume [:resume "t1" "s" "text" {}]
+        post [:post "t1" "s" "text" {}]
+        at #(core/local-time (core/fmt-utc (java.time.Instant/ofEpochMilli %)))
+        phrase (str "Claude Code's background daemon (pid 69651, started " (at (:started d))
+                    ") is older than the console login (" (at (:login d)) ")")]
+    (testing "daemon-pid: the pid line of `claude daemon status`"
+      (is (= 69651 (core/daemon-pid "status:  running\npid:     69651\nsocket:  /tmp/x.sock\n")))
+      (is (= 7 (core/daemon-pid "pid: 7")))
+      (is (every? nil? (map core/daemon-pid ["no daemon running" "" nil "ppid: 4" "the pid: 5" "pid: none"]))))
+    (testing "stale-daemon: started before the console login"
+      (is (= d stale))
+      (is (= d (core/stale-daemon (assoc d :other 1))) "the three it compares, nothing else")
+      (is (nil? (core/stale-daemon (assoc d :login (- now (* 90 minute))))) "younger than the login")
+      (is (nil? (core/stale-daemon (assoc d :login (:started d)))) "started at the login: not older")
+      (is (every? nil? (map #(core/stale-daemon (dissoc d %)) [:pid :started :login])) "anything unknown: no verdict"))
+    (testing "daemon-probe?: before a start or resume; while one is stale, every daemon-recheck-ms"
+      (is (= 30000 core/daemon-recheck-ms))
+      (is (true? (core/daemon-probe? {} [post start] now 30000)))
+      (is (true? (core/daemon-probe? {} [resume] now 30000)))
+      (is (false? (core/daemon-probe? {} [post [:stop "s" {}]] now 30000)) "nothing to start: not looked at")
+      (is (false? (core/daemon-probe? nil nil now 30000)))
+      (is (false? (core/daemon-probe? {:stale stale :checked-at (- now 29999)} [start] now 30000)) "too soon, starts or not")
+      (is (true? (core/daemon-probe? {:stale stale :checked-at (- now 30000)} [] now 30000)) "stale: looked at again with nothing to start")
+      (is (true? (core/daemon-probe? {:notice {:thread "n"} :checked-at (- now 30000)} [] now 30000)) "a notice left to close"))
+    (testing "held-back: no start or resume through a stale daemon; the rest goes on"
+      (is (= [post] (core/held-back [start post resume] stale)))
+      (is (= [start post resume] (core/held-back [start post resume] nil)))
+      (is (= [] (core/held-back nil stale))))
+    (testing "remember: the verdict, when it was looked at, and the notice"
+      (let [r #(core/remember %1 %2 now)
+            m (core/serve-memory {})
+            n (r m [:daemon-noticed {:thread "t9" :number 9 :pid 69651 :subject "x"}])]
+        (is (= {:stale stale :checked-at now} (:daemon (r m [:daemon-checked stale]))))
+        (is (= {} (:daemon (r (r m [:daemon-checked stale]) [:daemon-checked nil]))) "no longer stale: nothing to remember")
+        (is (= {:notice {:thread "t9" :number 9 :pid 69651}} (:daemon n)))
+        (is (= {:notice {:thread "t9" :number 9 :pid 69651} :checked-at now} (:daemon (r n [:daemon-checked nil])))
+            "a notice left to close: looked at again in time")
+        (is (= {} (:daemon (r n [:daemon-notice-closed]))))
+        (is (= (dissoc m :daemon) (dissoc (r m [:daemon-checked stale]) :daemon)) "nothing else changes")))
+    (testing "daemon-notice-actions: one notice per stale daemon, closed once it is replaced"
+      (let [noticed {:thread "t9" :number 9 :pid 69651}
+            other (assoc stale :pid 70000)
+            text-of #(:text (second (first %)))]
+        (is (= [[:daemon-notice {:pid 69651 :subject core/daemon-notice-subject :text (core/daemon-notice-text stale)}]]
+               (core/daemon-notice-actions nil stale 69651)))
+        (is (= [] (core/daemon-notice-actions noticed stale 69651)) "told already")
+        (is (= [] (core/daemon-notice-actions nil nil nil)) "nothing stale, nothing told")
+        (is (= [[:daemon-notice-close {:thread "t9" :number 9
+                                       :text "The stale daemon (pid 69651) is gone: serve starts and resumes sessions again."}]]
+               (core/daemon-notice-actions noticed nil nil)))
+        (is (= "The stale daemon (pid 69651) is gone, replaced by pid 70000: serve starts and resumes sessions again."
+               (text-of (core/daemon-notice-actions noticed nil 70000))))
+        (is (= "Claude Code's background daemon (pid 69651) no longer counts as stale: serve starts and resumes sessions again."
+               (text-of (core/daemon-notice-actions noticed nil 69651)))
+            "the same daemon, the login unknown or older now")
+        (let [acts (core/daemon-notice-actions noticed other 70000)]
+          (is (= [:daemon-notice-close :daemon-notice] (mapv first acts)) "another stale daemon: a notice of its own")
+          (is (= "The daemon this notice is about (pid 69651) is gone, but the one now running (pid 70000) is stale too: a new notice says so."
+                 (text-of acts)))
+          (is (= 70000 (:pid (second (second acts))))))))
+    (testing "texts: the notice, oncall's line, status"
+      (let [body (core/daemon-notice-text stale)]
+        (is (= phrase (core/stale-daemon-phrase stale)))
+        (is (= "postmaster: Claude Code's background daemon is stale, so serve starts no sessions" core/daemon-notice-subject))
+        (is (str/starts-with? body (str phrase ", so the sessions it runs have no DNS, keychain or launchd session. "
+                                        "serve starts and resumes none until it is replaced: mail for the agents on call waits meanwhile, "
+                                        "and messages for sessions that run are still posted into them.\n\n")))
+        (is (str/includes? body (str "To fix it, run `claude daemon stop --any` from your own terminal, not from a Claude Code session. "
+                                     "It ends every background session on this machine, so run it when none has work in flight")))
+        (is (str/ends-with? body (str "and closes this thread.\n\n" core/notice-trailer))))
+      (is (= (str "serve starts no sessions: " phrase
+                  "; `claude daemon stop --any`, from your own terminal, replaces it and ends every background session")
+             (core/daemon-line stale)))
+      (let [view {:pid 69651 :started (core/fmt-utc (java.time.Instant/ofEpochMilli (:started d)))
+                  :login (core/fmt-utc (java.time.Instant/ofEpochMilli (:login d)))}
+            st #(core/status {:now "2026-10-31T11:00:00.000Z" :me "user" :threads [] :seen {} :duty [] :memory %})]
+        (is (= view (core/stale-daemon-view {:daemon {:stale stale :checked-at now}})))
+        (is (nil? (core/stale-daemon-view (core/serve-memory {}))))
+        (is (= view (:stale-daemon (st {:daemon {:stale stale}}))) "status: while serve remembers one")
+        (is (not (contains? (st (core/serve-memory {})) :stale-daemon)) "else not there at all")))))
 
 ;; ================================================================ unit: drafts
 
@@ -2346,10 +2435,19 @@
    agents.json, `agents --json --all` with all.json; `--bg` prints the
    background service's start line and `backgrounded · <bg.id, else
    deadbeef> · <its --name>`, or, while bg.fail exists, that file with exit
-   1; `stop` and `rm` say what they stopped or removed. Returns its path."
+   1; `stop` and `rm` say what they stopped or removed. `daemon …` calls
+   go to daemon.log instead, so the calls above are as they were, and
+   answer with daemon.status, nothing while it is missing, or, while
+   daemon.fail exists, that file with exit 1. Returns its path."
   [d]
   (script! d "claude"
            (str "d=\"$(dirname \"$0\")\"\n"
+                "if [ \"$1\" = daemon ]; then\n"
+                "  { printf '%s\\037' \"$@\"; printf '\\036'; } >> \"$d/daemon.log\"\n"
+                "  if [ -e \"$d/daemon.fail\" ]; then cat \"$d/daemon.fail\"; exit 1; fi\n"
+                "  if [ -e \"$d/daemon.status\" ]; then cat \"$d/daemon.status\"; fi\n"
+                "  exit 0\n"
+                "fi\n"
                 "{ printf '%s\\037' \"$@\"; printf 'cwd=%s\\037sid=%s\\036' \"$(pwd -P)\" \"${CLAUDE_CODE_SESSION_ID:-}\"; } >> \"$d/claude.log\"\n"
                 "case \"$1\" in\n"
                 "  agents) case \" $* \" in *' --all '*) cat \"$d/all.json\" ;; *) cat \"$d/agents.json\" ;; esac ;;\n"
@@ -2369,6 +2467,12 @@
     (if (fs/exists? f)
       (mapv #(str/split % #"\u001f") (remove str/blank? (str/split (slurp (str f)) #"\u001e")))
       [])))
+
+(defn daemon-calls
+  "How many times the fake claude in `d` was asked about its daemon."
+  [d]
+  (let [f (fs/path d "daemon.log")]
+    (if (fs/exists? f) (count (remove str/blank? (str/split (slurp (str f)) #"\u001e"))) 0)))
 
 (defn serve-file [nm] (fs/path *store* "duty" "serve" nm))
 (defn serve-state [] (edn/read-string (slurp (str (serve-file "state.edn")))))
@@ -2421,7 +2525,7 @@
             (serve)
             (is (= [] (calls)))
             (is (not (contains? (serve-state) :repos)))
-            (is (= {:threads {} :sessions {} :agents {} :land {} :postmaster {}} (memory)))
+            (is (= {:threads {} :sessions {} :agents {} :land {} :postmaster {} :daemon {}} (memory)))
             (is (= "on call" (oncall-text)) "not backing off"))
           (let [id (out {:who "website"} "@infra" "Rotate the key")]
             (testing "a new thread: a background session of its own, in the repo, named for the thread"
@@ -2587,7 +2691,7 @@
               (is (= [id] (keys (:threads (memory)))) "the thread is kept while its close is news for infra")
               (out as-session "read" id)
               (serve)
-              (is (= {:threads {} :sessions {} :agents {} :land {} :postmaster {}} (memory)) "read: forgotten")))
+              (is (= {:threads {} :sessions {} :agents {} :land {} :postmaster {} :daemon {}} (memory)) "read: forgotten")))
           (testing "`claude --bg` fails (an untrusted folder): back off, and say why"
             (spit (str (fs/path d "bg.fail")) (str "Starting background service…\nWorkspace not trusted. Run `claude` in " infra-real " once…\n"))
             (let [id (out {:who "website"} "@infra" "Anyone?")
@@ -3110,6 +3214,100 @@
               (is (= (str "cwd=" real) (nth (first (starts)) 4)))
               (is (= "done" (:status n)))
               (is (= "Delivered now: #1 no longer waits on infra." (:body (last (:msgs (thread-json (:id n))))))))))))))
+
+(deftest serve-starts-nothing-through-a-stale-daemon
+  (with-store
+    (with-dir [d]
+      (let [{:keys [env notices]} (postmaster-rig d)
+            daemon (p/process ["sleep" "600"])
+            pid (.pid ^Process (:proc daemon))
+            started (-> (java.lang.ProcessHandle/of pid) .get .info .startInstant .get .toEpochMilli)
+            stale {:pid pid :started started :login (+ started 60000)}
+            serve (fn [login] (let [r (am {:env (assoc env "AGENT_MAIL_LOGIN_AT" (str login))} "serve" "--once")]
+                                (is (zero? (:exit r)) (:err r))
+                                (:err r)))
+            infra (str (fs/create-dirs (fs/path d "infra")))
+            starts #(filter (fn [c] (= "--bg" (first c))) (claude-calls d))
+            daemon-memory #(:daemon (core/serve-memory (serve-state)))
+            again! #(spit (str (serve-file "state.edn")) (pr-str (assoc-in (serve-state) [:daemon :checked-at] 0)))]
+        (spit (str (fs/path d "daemon.status")) (str "status:  running\npid:     " pid "\nsocket:  /tmp/daemon.sock\n"))
+        (out {:env user-shell} "oncall" "add" "infra" infra)
+        (try
+          (testing "nothing to start: the daemon is not asked"
+            (serve (:login stale))
+            (is (= 0 (daemon-calls d))))
+          (let [id (out {:who "website"} "@infra" "Rotate the key")]
+            (testing "a daemon older than the login: no session started, the user told once, oncall says why"
+              (let [log (serve (:login stale))
+                    [n :as ns] (notices)]
+                (is (= 1 (daemon-calls d)))
+                (is (empty? (starts)) "no `claude --bg`")
+                (is (str/includes? log (str "daemon: " (core/stale-daemon-phrase stale)
+                                            ": starting and resuming no sessions until it is replaced (`claude daemon stop --any`)")))
+                (is (str/includes? log "postmaster: notice #2 to user: Claude Code's background daemon (pid "))
+                (is (= 1 (count ns)))
+                (is (= [core/daemon-notice-subject "user" "open"] ((juxt :subject :owner :status) n)))
+                (is (= (core/daemon-notice-text stale) (:body (first (:msgs (thread-json (:id n)))))))
+                (is (= {:stale stale :notice {:thread (:id n) :number 2 :pid pid}} (dissoc (daemon-memory) :checked-at)))
+                (is (= {} (:agents (core/serve-memory (serve-state)))) "no back-off")
+                (is (str/includes? (out {:env env} "oncall") (str "\n" (core/daemon-line stale))))
+                (let [st (status-json {:env env})]
+                  (is (= [id] (:undelivered st)))
+                  (is (= pid (get-in st [:stale-daemon :pid]))))))
+            (testing "the next round: not asked again yet, nothing said again"
+              (let [log (serve (:login stale))]
+                (is (= 1 (daemon-calls d)))
+                (is (empty? (starts)))
+                (is (not (str/includes? log "daemon:")))
+                (is (= 1 (count (notices))))))
+            (testing "asked again once 30 s have passed: still stale, so still nothing, and no second notice"
+              (again!)
+              (let [log (serve (:login stale))]
+                (is (= 2 (daemon-calls d)))
+                (is (empty? (starts)))
+                (is (not (str/includes? log "daemon:")) "logged once per daemon")
+                (is (= 1 (count (notices))))))
+            (testing "the daemon younger than the login: the session starts, and the notice is closed"
+              (again!)
+              (let [log (serve (- started 60000))
+                    [n] (notices)
+                    m (last (:msgs (thread-json (:id n))))
+                    text (str "Claude Code's background daemon (pid " pid ") no longer counts as stale: serve starts and resumes sessions again.")]
+                (is (= 3 (daemon-calls d)))
+                (is (str/includes? log (str "daemon: " text)))
+                (is (str/includes? log "start \"📫 infra #1\" (deadbeef) for #1"))
+                (is (= 1 (count (starts))))
+                (is (str/includes? log (str "postmaster: notice #2 closed: " text)))
+                (is (= ["postmaster" "user" "done" text] ((juxt :from :to :status :body) m)))
+                (is (= {} (daemon-memory)))
+                (is (not (str/includes? (out {:env env} "oncall") "serve starts no sessions")))
+                (is (not (contains? (status-json {:env env}) :stale-daemon))))))
+          (is (str/blank? (store-git "status" "--porcelain")) "every write committed")
+          (finally (p/destroy daemon)))))))
+
+(deftest serve-starts-sessions-when-the-daemon-is-unknown
+  (with-store
+    (with-dir [d]
+      (let [{:keys [serve notices]} (postmaster-rig d)
+            infra (str (fs/create-dirs (fs/path d "infra")))
+            starts #(filter (fn [c] (= "--bg" (first c))) (claude-calls d))]
+        (out {:env user-shell} "oncall" "add" "infra" infra)
+        (testing "`claude daemon status` fails: sessions start as before"
+          (spit (str (fs/path d "daemon.fail")) "error: unknown command 'daemon'\n")
+          (out {:who "website"} "@infra" "Rotate the key")
+          (is (str/includes? (serve) "start \"📫 infra #1\" (deadbeef) for #1"))
+          (is (= 1 (daemon-calls d)))
+          (is (= 1 (count (starts)))))
+        (testing "it names no pid (no daemon running): sessions start as before"
+          (fs/delete (fs/path d "daemon.fail"))
+          (spit (str (fs/path d "daemon.status")) "no daemon running\n")
+          (spit (str (fs/path d "bg.id")) "cafebabe")
+          (out {:who "website"} "@infra" "And the DNS?")
+          (is (str/includes? (serve) "start \"📫 infra #2\" (cafebabe) for #2"))
+          (is (= 2 (daemon-calls d)))
+          (is (= 2 (count (starts)))))
+        (is (empty? (notices)))
+        (is (= {} (:daemon (core/serve-memory (serve-state)))))))))
 
 (deftest mail-to-the-postmaster
   (with-store

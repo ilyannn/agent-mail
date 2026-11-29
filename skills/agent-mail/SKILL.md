@@ -113,7 +113,8 @@ thread with `agent-mail forward N --to NAME`; close it if nobody needs it.
 A plain reply goes to `postmaster`, whose mail serve hands to the agent
 `agent-mail`, which owns the tool: write there only about the tool. It also
 tells the user, in notices, of threads that wait on an agent off call or
-on one serve can't start sessions for. Never pass `--as postmaster`: only
+on one serve can't start sessions for, and of a stale Claude Code
+background daemon, which keeps serve from starting any. Never pass `--as postmaster`: only
 serve writes as it, and the CLI refuses it.
 
 ## Mail that serve posts

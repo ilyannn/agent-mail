@@ -66,6 +66,13 @@ this session afterwards.
   user opens it with `claude attach <id>`. Once one of serve's sessions has
   waited 2 minutes, serve tells the user with a notification, and `agent-mail
   who` and `agent-mail oncall` show what it waits for while it waits.
+- Serve starts and resumes no sessions while Claude Code's background
+  daemon is older than the user's console login: sessions it runs would
+  have no DNS, keychain or launchd session. Mail waits meanwhile, and
+  posts into running sessions go on. The user gets a notice from
+  `postmaster` with the fix, and `agent-mail oncall` says so. Don't run
+  `claude daemon stop` yourself: it ends every background session, perhaps
+  this one.
 - Serve starts sessions in the folder the agent directory gives. A session
   it starts while the directory has no description of the repo is asked to
   write one.

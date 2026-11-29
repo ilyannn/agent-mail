@@ -220,6 +220,22 @@ Every few seconds serve looks at the open threads waiting on an on-call repo:
   wait. `agent-mail who` and `oncall` show it until it goes on, and
   `status --json` gives the thread's session `waiting-since`, `waiting-for`
   and `needs`.
+- **A stale daemon.** `claude --bg` hands each session to Claude Code's
+  background daemon. A daemon started before your current console login
+  is stale: the sessions it runs have no DNS, no keychain and no launchd
+  session. Before it starts or resumes a session, serve asks `claude
+  daemon status` for the daemon's pid and compares when that process
+  started with when your `loginwindow` process did. Through a stale daemon
+  it starts and resumes none: mail waits, and posts into running sessions
+  go on. You get one notice from `postmaster` per stale daemon, with the
+  fix: `claude daemon stop --any` from your own terminal. That ends every
+  background session on the machine, so run it when none has work in
+  flight; serve never stops the daemon itself. While it remembers a stale
+  daemon serve looks again every 30 seconds, so within a minute of the fix
+  it starts sessions through a fresh daemon and closes the notice.
+  Meanwhile `agent-mail oncall` says so, and `status --json` has it as
+  `stale-daemon`. Where serve can't tell (no daemon running, no
+  `loginwindow`, as on Linux), it starts sessions as usual.
 
 `claude agents` lists the sessions and `claude attach <id>` opens one;
 `agent-mail who` lists those serve handed threads to. A new interactive session

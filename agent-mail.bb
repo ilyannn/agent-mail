@@ -884,6 +884,12 @@
       (str "serve: running (pid " pid ")")
       "serve: not running, so nothing on call is delivered; start `agent-mail serve` (`just install-serve` in the agent-mail repo keeps it running)")))
 
+(defn daemon-line
+  "One line, for `oncall`, while serve remembers Claude Code's background
+   daemon as stale (core/daemon-line); nil otherwise."
+  []
+  (some-> (get-in (serve-memory) [:daemon :stale]) core/daemon-line))
+
 (def wezterm-app "/Applications/WezTerm.app/Contents/MacOS/wezterm")
 
 (defn wezterm-bin
@@ -1653,8 +1659,9 @@
   (when-not (:alive (serve-info)) (println (serve-line))))
 
 (defn cmd-oncall
-  "Lists the agents on call, then the postmaster's open notices (--json:
-   oncall-view's entries alone). `add` and
+  "Lists the agents on call, then the postmaster's open notices, whether
+   serve runs, and whether it starts no sessions because Claude Code's
+   background daemon is stale (--json: oncall-view's entries alone). `add` and
    `remove` set the directory's oncall field: `add [NAME [DIR]]` puts NAME
    on call, at DIR when given (adding it, or moving it there, which only
    NAME itself or the user may do, see put-agent!); no arguments, the
@@ -1691,7 +1698,8 @@
                   (doseq [o v] (println (format "%-20s %-40s %s" (:repo o) (:dir o) (:text o))))
                   (println "nothing on call"))
                 (run! println (notice-lines "%-20s %-40s %s"))
-                (println (serve-line)))))
+                (println (serve-line))
+                (some-> (daemon-line) println))))
     (fail "unknown oncall command" sub "(add or remove)")))
 
 (defn optional-text
@@ -1994,7 +2002,8 @@
    The postmaster's actions (core/postmaster-actions) too: a bounce or a
    notice's update is written only while the thread is as decided (else
    a later round decides again), a close only while the notice still
-   waits on the user (else it is forgotten)."
+   waits on the user (else it is forgotten). So are those of its notice
+   about a stale daemon (core/daemon-notice-actions)."
   [memory [kind & args :as action] now]
   (let [remember #(core/remember memory % now)
         agent-m #(get-in memory [:agents %])
@@ -2110,6 +2119,16 @@
       :notice-forget (let [[[agent nkind]] args]
                        (log! (str "postmaster: the " nkind " notice on " agent " no longer holds, and the user has its thread"))
                        (remember action))
+      :daemon-notice (let [[{:keys [pid subject text]}] args
+                           [id number] (postmaster-thread! subject text)]
+                       (log! (str "postmaster: notice #" number " to user: Claude Code's background daemon (pid " pid ") is stale"))
+                       (remember [:daemon-noticed {:thread id :number number :pid pid}]))
+      :daemon-notice-close (let [[{:keys [thread number text]}] args]
+                             (log! (str "postmaster: notice #" number
+                                        (if (postmaster-write! thread {:to "user" :body text :status "done"} waits-on-user?)
+                                          (str " closed: " text)
+                                          " no longer holds, and the user has its thread")))
+                             (remember [:daemon-notice-closed]))
       (do (log! "unknown action" (pr-str kind)) memory))))
 
 (defn postmaster-round!
@@ -2138,14 +2157,81 @@
               memory actions))
     (catch Exception e (log! (str "postmaster: round failed: " (ex-message e))) memory)))
 
+;; ---- Claude Code's background daemon (see core/stale-daemon)
+
+(defn process-start
+  "When process `pid` started, epoch ms; nil when it doesn't run or the
+   system doesn't say. Never throws."
+  [pid]
+  (try (some-> (.orElse (java.lang.ProcessHandle/of pid) nil) .info .startInstant (.orElse nil) .toEpochMilli)
+       (catch Exception _ nil)))
+
+(defn login-at
+  "When the user's console login began, epoch ms: AGENT_MAIL_LOGIN_AT when
+   set (tests set it), else when the user's newest loginwindow process
+   started (macOS); nil when there is none, as on Linux or over SSH alone.
+   Never throws."
+  []
+  (let [e (System/getenv "AGENT_MAIL_LOGIN_AT")]
+    (if-not (str/blank? e)
+      (parse-long (str/trim e))
+      (try
+        (let [me (System/getProperty "user.name")
+              starts (keep (fn [^java.lang.ProcessHandle h]
+                             (let [i (.info h)]
+                               (when (and (some-> (.orElse (.command i) nil) (str/ends-with? "/loginwindow"))
+                                          (= me (.orElse (.user i) nil)))
+                                 (some-> (.orElse (.startInstant i) nil) .toEpochMilli))))
+                           (iterator-seq (.iterator (java.lang.ProcessHandle/allProcesses))))]
+          (when (seq starts) (apply max starts)))
+        (catch Exception _ nil)))))
+
+(defn daemon-facts
+  "Claude Code's background daemon as core/stale-daemon takes it, {:pid
+   :started :login}: its pid from `claude daemon status`, when that
+   process started, and when the console login began (login-at); each nil
+   when unknown, as when no daemon runs or claude fails. Never throws."
+  []
+  (let [r (run-claude! {:timeout-ms 15000} "daemon" "status")
+        pid (when (zero? (:exit r)) (core/daemon-pid (str (:out r) "\n" (:err r))))]
+    {:pid pid :started (when pid (process-start pid)) :login (when pid (login-at))}))
+
+(defn daemon-round!
+  "Claude Code's background daemon's part of a round, before the round's
+   `actions` (core/serve-actions') are carried out: looks at the daemon
+   when core/daemon-probe? says so (daemon-facts), logs once per stale
+   daemon and once when it is no longer stale, starts or closes the
+   postmaster's notice about it (core/daemon-notice-actions), and leaves
+   out the round's starts and resumes while the daemon is stale
+   (core/held-back). Returns [memory actions]. A notice that can't be
+   written is logged and decided again at the next look; never throws."
+  [memory actions now]
+  (let [dm (:daemon memory)]
+    (if-not (core/daemon-probe? dm actions now core/daemon-recheck-ms)
+      [memory (core/held-back actions (:stale dm))]
+      (let [{:keys [pid] :as facts} (daemon-facts)
+            stale (core/stale-daemon facts)
+            was (:stale dm)]
+        (cond (and stale (not= (:pid stale) (:pid was)))
+              (log! (str "daemon: " (core/stale-daemon-phrase stale)
+                         ": starting and resuming no sessions until it is replaced (`claude daemon stop --any`)"))
+              (and was (not stale))
+              (log! (str "daemon: " (core/daemon-close-text (:pid was) pid nil))))
+        (let [memory (reduce (fn [m a]
+                               (try (carry-out! m a now)
+                                    (catch Exception e (log! (str "postmaster: " (name (first a)) " failed: " (ex-message e))) m)))
+                             memory (core/daemon-notice-actions (:notice dm) stale pid))]
+          [(core/remember memory [:daemon-checked stale] now) (core/held-back actions stale)])))))
+
 (defn serve-round!
-  "One round: gathers what core/serve-actions decides on, carries out its
-   actions, then the postmaster's (postmaster-round!), and returns serve's
-   memory after them. The agents on call and their folders come from the
-   directory (migrated first, once). Reads every thread, for the
-   postmaster; delivers only while something is on call or remembered,
-   and asks Claude Code for its sessions only when core/serve-wants says
-   so."
+  "One round: gathers what core/serve-actions decides on, leaves out its
+   starts and resumes while Claude Code's background daemon is stale
+   (daemon-round!), carries out the rest, then the postmaster's actions
+   (postmaster-round!), and returns serve's memory after them. The agents
+   on call and their folders come from the directory (migrated first,
+   once). Reads every thread, for the postmaster; delivers only while
+   something is on call or remembered, and asks Claude Code for its
+   sessions only when core/serve-wants says so."
   [memory {:keys [grace-ms check-ms]}]
   (when (fs/exists? (fs/path store ".git")) (migrate-directory!))
   (let [d (directory)
@@ -2153,23 +2239,23 @@
         now (System/currentTimeMillis)
         threads (vec (all-threads))
         on-duty (set (map :repo (filter :on-duty (duty-view))))
-        memory (if (and (empty? oncall) (every? empty? (vals (dissoc memory :land :postmaster))))
-                 memory
-                 (let [in {:now now :memory memory :grace-ms grace-ms :check-ms check-ms :max-starts core/starts-per-round
-                           :oncall (update-vals oncall #(update % :dir real-dir))
-                           :threads threads
-                           :seen (into {} (for [a (keys oncall)] [a (try (seen-map a) (catch Exception _ {}))]))
-                           :on-duty on-duty}
-                       wants (core/serve-wants in)
-                       live (when (:live wants) (claude-agents false))
-                       known (when (and (:known wants) (:sessions live)) (claude-agents true))
-                       actions (core/serve-actions
-                                (assoc in
-                                       :live (some-> (:sessions live) live-sessions)
-                                       :known (:sessions known)
-                                       :agents-error (or (:error live) (:error known))
-                                       :expiry (memoize transcript-expiry)))]
-                   (reduce #(carry-out! %1 %2 now) memory actions)))]
+        actions (when-not (and (empty? oncall) (every? empty? (vals (dissoc memory :land :postmaster :daemon))))
+                  (let [in {:now now :memory memory :grace-ms grace-ms :check-ms check-ms :max-starts core/starts-per-round
+                            :oncall (update-vals oncall #(update % :dir real-dir))
+                            :threads threads
+                            :seen (into {} (for [a (keys oncall)] [a (try (seen-map a) (catch Exception _ {}))]))
+                            :on-duty on-duty}
+                        wants (core/serve-wants in)
+                        live (when (:live wants) (claude-agents false))
+                        known (when (and (:known wants) (:sessions live)) (claude-agents true))]
+                    (core/serve-actions
+                     (assoc in
+                            :live (some-> (:sessions live) live-sessions)
+                            :known (:sessions known)
+                            :agents-error (or (:error live) (:error known))
+                            :expiry (memoize transcript-expiry)))))
+        [memory actions] (daemon-round! memory actions now)
+        memory (reduce #(carry-out! %1 %2 now) memory actions)]
     (postmaster-round! memory {:now now :threads threads :d d :oncall oncall :on-duty on-duty})))
 
 (defn write-serve-state! [memory interval]
@@ -2325,8 +2411,10 @@
                                               one)
   agent-mail oncall [--json]                  agents on call: serve hands each of their threads
                                               to a Claude Code session; also why serve can't
-                                              land what one pushed in the main checkout, and
-                                              the postmaster's open notices
+                                              land what one pushed in the main checkout, the
+                                              postmaster's open notices, and whether a stale
+                                              background daemon keeps serve from starting
+                                              sessions (see serve)
   agent-mail oncall add [NAME [DIR]]          put an agent on call: NAME (at DIR: added, or
                                               moved there); no arguments: this folder's agent,
                                               else this repo at its main worktree, or outside
@@ -2371,6 +2459,17 @@
                                               lists them, `claude attach ID` opens one. One serve
                                               at a time; --standby (launchd's) waits for a
                                               running one to end.
+                                              None is started or resumed while Claude Code's
+                                              background daemon is older than the console
+                                              login (its sessions would have no DNS, keychain
+                                              or launchd session): serve asks `claude daemon
+                                              status` before it starts one, and every 30 s
+                                              while the daemon is stale. Mail waits, posts go
+                                              on, `oncall` says why (status --json:
+                                              stale-daemon), and you get one notice from
+                                              postmaster with the fix: `claude daemon stop
+                                              --any` from your own terminal, which ends every
+                                              background session. serve never stops it itself.
                                               Its postmaster, a role and not a session, looks
                                               at the open threads nothing delivers each round.
                                               One waiting on a name not in the directory goes
@@ -2390,7 +2489,9 @@
                                               session (its activity: busy, idle, waiting);
                                               each agent's sessions, the running Claude
                                               Code sessions in its folder with their
-                                              activity; and postmaster, the open notices
+                                              activity; postmaster, the open notices; and
+                                              stale-daemon {pid started login}, only while
+                                              serve starts no sessions because of one
   agent-mail hook                             SessionStart hook output
   agent-mail whoami                           who the caller is
 
@@ -2421,7 +2522,8 @@ shell finds. When the account's shell ($SHELL) is zsh, claude is started
 through it (zsh -c 'exec claude …'), so ~/.zshenv sets the environment,
 PATH included, that a session's commands see. serve reads Claude Code's
 registry (sessions/PID.json) and transcripts (projects/*/ID.jsonl) under
-CLAUDE_CONFIG_DIR, else ~/.claude.
+CLAUDE_CONFIG_DIR, else ~/.claude. It takes the console login's time from
+your loginwindow process (AGENT_MAIL_LOGIN_AT, epoch ms, overrides it).
 A classic wait titles its WezTerm tab (AGENT_MAIL_WEZTERM, else wezterm on PATH).
 Store: $AGENT_MAIL_DIR, else ~/.local/share/agent-mail.")
 

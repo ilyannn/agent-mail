@@ -584,7 +584,7 @@
 ;; is compatible. UIs refuse a schema they don't know.
 (def status-schema 1)
 
-(declare thread-session postmaster-view agent-sessions)
+(declare thread-session postmaster-view agent-sessions stale-daemon-view)
 
 (defn status
   "Everything at once, for a UI that must not re-derive anything: every thread
@@ -596,8 +596,10 @@
    given; and the undelivered thread ids; the on-call repos and whether
    serve runs; the agent directory, each agent with its running sessions
    and what each is doing (:sessions, see agent-sessions); for a thread
-   serve delivered, the session holding it (thread-session); and the
-   postmaster's open notices (postmaster-view).
+   serve delivered, the session holding it (thread-session); the
+   postmaster's open notices (postmaster-view); and, only while serve
+   remembers Claude Code's background daemon as stale, so it starts no
+   sessions, :stale-daemon (stale-daemon-view).
    `seen` maps each reader (the caller and every participant) to their seen
    markers; `duty` is the duty records with :on-duty already decided;
    `oncall` is oncall-view's list, `serve` is {:alive :pid}, `memory`
@@ -620,11 +622,12 @@
                             (thread-session memory (:id th)) (assoc :session (thread-session memory (:id th)))))))
                  (sort-by :updated #(compare %2 %1))
                  vec)]
-    {:schema status-schema :now now :me me :threads ths :duty (vec duty) :undelivered (undelivered ths)
-     :oncall (vec oncall) :serve (or serve {:alive false :pid nil})
-     :agents (let [by-agent (agent-sessions agents live)]
-               (mapv #(assoc % :sessions (get by-agent (:name %) [])) agents))
-     :postmaster (postmaster-view memory (into {} (map (juxt :id identity)) threads))}))
+    (cond-> {:schema status-schema :now now :me me :threads ths :duty (vec duty) :undelivered (undelivered ths)
+             :oncall (vec oncall) :serve (or serve {:alive false :pid nil})
+             :agents (let [by-agent (agent-sessions agents live)]
+                       (mapv #(assoc % :sessions (get by-agent (:name %) [])) agents))
+             :postmaster (postmaster-view memory (into {} (map (juxt :id identity)) threads))}
+      (stale-daemon-view memory) (assoc :stale-daemon (stale-daemon-view memory)))))
 
 ;; ---------------------------------------------------------------- serve: a session per thread
 ;; `agent-mail serve` hands the mail of on-call agents to Claude Code
@@ -653,7 +656,9 @@
 ;;                                                       in this row)}}
 ;;    :land     {agent {:blocked (why its main checkout can't be brought
 ;;                                up to date, see land-plan)}}
-;;    :postmaster {:pending :notices} (see postmaster-actions)}
+;;    :postmaster {:pending :notices} (see postmaster-actions)
+;;    :daemon   {:stale :checked-at :notice} (Claude Code's background
+;;                                daemon, see stale-daemon)}
 ;; :state is "starting" (started or resumed, not listed by `claude agents`
 ;; yet), "live", "stopped" or "gone" (not even `claude agents --all` lists
 ;; it). The functions here decide; serve gathers and carries out.
@@ -1103,7 +1108,7 @@
    missing or not a map, so an older serve's state (tabs, under :repos)
    reads as nothing remembered."
   [st]
-  (into {} (for [k [:threads :sessions :agents :land :postmaster]] [k (let [v (get st k)] (if (map? v) v {}))])))
+  (into {} (for [k [:threads :sessions :agents :land :postmaster :daemon]] [k (let [v (get st k)] (if (map? v) v {}))])))
 
 (defn- newest-file [th] (:file (peek (vec (:msgs th)))))
 
@@ -1463,7 +1468,12 @@
    [:bounced T] once its bounce is written, [:noticed K info] once its
    notice thread is (info with its :thread and :number),
    [:notice-updated K info] and [:notice-closed K] once those are, or
-   could not be, written."
+   could not be, written. Claude Code's background daemon's (see
+   stale-daemon): [:daemon-checked stale] after a look at it, `stale`
+   stale-daemon's verdict (nil: not stale), the time of the look kept
+   while there is a stale daemon or a notice to remember;
+   [:daemon-noticed {:thread :number :pid}] once its notice thread is
+   written, [:daemon-notice-closed] once that is closed, or could not be."
   [memory [kind & args] now]
   (let [known-thread (fn [m t f & xs] (if (get-in m [:threads t]) (apply update-in m [:threads t] f xs) m))
         known-session (fn [m k f & xs] (if (get-in m [:sessions k]) (apply update-in m [:sessions k] f xs) m))
@@ -1532,6 +1542,12 @@
                           (update-in memory [:postmaster :notices k] merge (select-keys info [:threads :reason]))
                           memory))
       (:notice-closed :notice-forget) (update-in memory [:postmaster :notices] #(dissoc (or % {}) (first args)))
+      :daemon-checked (let [[stale] args]
+                        (update memory :daemon
+                                (fn [dm] (let [dm (if stale (assoc dm :stale stale) (dissoc dm :stale))]
+                                           (if (or stale (:notice dm)) (assoc dm :checked-at now) (dissoc dm :checked-at))))))
+      :daemon-noticed (assoc-in memory [:daemon :notice] (select-keys (first args) [:thread :number :pid]))
+      :daemon-notice-closed (update memory :daemon dissoc :notice)
       memory)))
 
 ;; ---- views
@@ -1920,6 +1936,136 @@
          (into {} (remove (comp nil? val))
                {:agent (:agent n) :kind (:kind n) :threads (vec (:threads n)) :notice (:thread n) :number (:number n)
                 :reason (:reason n)}))))
+
+;; ---------------------------------------------------------------- serve: Claude Code's background daemon
+;; `claude --bg` hands each session to Claude Code's background daemon. A
+;; daemon started before the user's current console login is stale: the
+;; sessions it runs have no DNS, no keychain and no launchd session. Before
+;; a round starts or resumes a session serve looks at the daemon
+;; (daemon-probe?), and through a stale one it starts and resumes none
+;; (held-back): mail waits, posts into running sessions go on. The user
+;; hears of it by one notice from postmaster per stale daemon
+;; (daemon-notice-actions), closed once the daemon is replaced. serve
+;; never stops the daemon itself: that ends every background session on
+;; the machine. Its memory, serve's :daemon, times in epoch ms:
+;;   {:stale      {:pid :started :login}  the last look found it stale
+;;    :checked-at                         that look, while there is a stale
+;;                                        daemon or a notice to remember
+;;    :notice     {:thread :number :pid}  the notice, about daemon :pid}
+
+(def daemon-recheck-ms
+  "How often serve looks at the background daemon while it remembers a
+   stale one, whether or not a round starts anything: `claude daemon
+   status` takes about half a second."
+  30000)
+
+(defn daemon-pid
+  "The background daemon's pid in what `claude daemon status` prints, its
+   line `pid:     69651`; nil when there is none."
+  [out]
+  (some-> (re-find #"(?m)^pid:\s+(\d+)" (str out)) second parse-long))
+
+(defn stale-daemon
+  "Daemon `d`, {:pid :started :login} (when it started and when the
+   console login began, epoch ms), when it is stale: started before the
+   login. nil when it isn't, or when any of the three is unknown."
+  [{:keys [pid started login] :as d}]
+  (when (and pid started login (< started login))
+    (select-keys d [:pid :started :login])))
+
+(defn daemon-probe?
+  "Whether serve looks at the background daemon at `now`, `daemon` being
+   its memory of it: while it remembers a stale daemon or a notice, once
+   `recheck-ms` (daemon-recheck-ms) have passed since the last look; else
+   only when `actions` (serve-actions') start or resume a session."
+  [daemon actions now recheck-ms]
+  (if (or (:stale daemon) (:notice daemon))
+    (>= (- now (or (:checked-at daemon) 0)) recheck-ms)
+    (boolean (some #(#{:start :resume} (first %)) actions))))
+
+(defn held-back
+  "`actions` without their starts and resumes while daemon `stale` (as
+   stale-daemon gives it) is: they are decided again in a later round, and
+   no back-off is recorded. All of them when `stale` is nil."
+  [actions stale]
+  (if stale (filterv #(not (#{:start :resume} (first %))) actions) (vec actions)))
+
+(defn- local-ms [ms] (local-time (fmt-utc (java.time.Instant/ofEpochMilli ms))))
+
+(defn stale-daemon-phrase
+  "Stale daemon `stale` in words, e.g. Claude Code's background daemon (pid
+   69651, started 2026-11-20 09:12 +01:00) is older than the console login
+   (2026-11-25 08:30 +01:00)."
+  [{:keys [pid started login]}]
+  (str "Claude Code's background daemon (pid " pid ", started " (local-ms started)
+       ") is older than the console login (" (local-ms login) ")"))
+
+(def daemon-notice-subject
+  "The subject of the postmaster's notice about a stale daemon."
+  "postmaster: Claude Code's background daemon is stale, so serve starts no sessions")
+
+(defn daemon-notice-text
+  "The body of the postmaster's notice about stale daemon `stale`: why it
+   keeps serve from starting sessions, what goes on meanwhile and the fix,
+   ending with notice-trailer."
+  [stale]
+  (str (stale-daemon-phrase stale) ", so the sessions it runs have no DNS, keychain or launchd session. "
+       "serve starts and resumes none until it is replaced: mail for the agents on call waits meanwhile, "
+       "and messages for sessions that run are still posted into them.\n\n"
+       "To fix it, run `claude daemon stop --any` from your own terminal, not from a Claude Code session. "
+       "It ends every background session on this machine, so run it when none has work in flight "
+       "(`claude agents` lists them). serve then starts sessions through a fresh daemon, within a minute, "
+       "and closes this thread.\n\n"
+       notice-trailer))
+
+(defn daemon-close-text
+  "What the postmaster writes closing its notice about stale daemon pid
+   `was` (and what serve logs when it is no longer stale), once a look finds
+   daemon `pid` (nil: none) with `stale` its verdict (stale-daemon)."
+  [was pid stale]
+  (cond stale (str "The daemon this notice is about (pid " was ") is gone, but the one now running (pid " pid
+                   ") is stale too: a new notice says so.")
+        (= was pid) (str "Claude Code's background daemon (pid " was ") no longer counts as stale:"
+                         " serve starts and resumes sessions again.")
+        :else (str "The stale daemon (pid " was ") is gone" (when pid (str ", replaced by pid " pid))
+                   ": serve starts and resumes sessions again.")))
+
+(defn daemon-notice-actions
+  "What becomes of the postmaster's notice about a stale daemon after a
+   look at the daemon, as data. `noticed` is the notice in serve's memory
+   ({:thread :number :pid}, nil when none), `stale` the look's verdict
+   (stale-daemon) and `pid` the daemon it found, nil when none. In this
+   order:
+   [:daemon-notice-close info]  the noticed daemon is not the stale one
+                                (any more): its thread (:thread :number)
+                                is closed with :text while it waits on the
+                                user, and the notice forgotten either way
+   [:daemon-notice info]        a stale daemon the user hasn't been told
+                                of: a new notice thread to them with
+                                :subject and :text, about daemon :pid"
+  [noticed stale pid]
+  (let [fresh? (not= (:pid noticed) (:pid stale))]
+    (vec (concat (when (and noticed fresh?)
+                   [[:daemon-notice-close (assoc (select-keys noticed [:thread :number])
+                                                 :text (daemon-close-text (:pid noticed) pid stale))]])
+                 (when (and stale fresh?)
+                   [[:daemon-notice {:pid (:pid stale) :subject daemon-notice-subject :text (daemon-notice-text stale)}]])))))
+
+(defn daemon-line
+  "What `oncall` says while serve remembers stale daemon `stale`: that
+   serve starts no sessions, why, and the fix."
+  [stale]
+  (str "serve starts no sessions: " (stale-daemon-phrase stale)
+       "; `claude daemon stop --any`, from your own terminal, replaces it and ends every background session"))
+
+(defn stale-daemon-view
+  "The stale daemon in serve's memory, for status: {:pid :started :login},
+   the times UTC stamps; nil when serve remembers none."
+  [memory]
+  (when-let [{:keys [pid started login]} (get-in memory [:daemon :stale])]
+    {:pid pid
+     :started (fmt-utc (java.time.Instant/ofEpochMilli started))
+     :login (fmt-utc (java.time.Instant/ofEpochMilli login))}))
 
 ;; ---------------------------------------------------------------- drafts
 
