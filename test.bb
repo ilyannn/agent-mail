@@ -1557,6 +1557,11 @@
     (is (= "/x/app" (core/worktree-path "/x/app-wt" "/x/app-wt" "/x/app")))
     (is (= "/x/app/src" (core/worktree-path "/x/app/src" "/x/app" "/x/app")) "the main worktree itself")
     (is (= "/y/z" (core/worktree-path "/y/z" "/x/app-wt" "/x/app")) "not inside the worktree"))
+  (testing "claude-worktree-home"
+    (is (= "/x/app" (core/claude-worktree-home "/x/app/.claude/worktrees/w/src")))
+    (is (= "/x/app" (core/claude-worktree-home "/x/app/.claude/worktrees/w")))
+    (is (= "/x/app/.claude" (core/claude-worktree-home "/x/app/.claude")))
+    (is (= "/x/app/src" (core/claude-worktree-home "/x/app/src"))))
   (testing "find-entry: the nearest folder that is an entry's, else the nearest with an entry's file id"
     (let [app {:name "app" :dir "/x/app" :file-id "1:10" :oncall true}
           docs {:name "app-docs" :dir "/x/app/docs" :file-id "1:11" :oncall true}

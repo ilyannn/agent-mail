@@ -684,7 +684,7 @@
   (let [d (real-dir (fs/absolutize dir))]
     (if-let [{:keys [top main]} (git-roots d)]
       {:folder (core/worktree-path d top main) :git true :main main}
-      {:folder d :git false})))
+      {:folder (core/claude-worktree-home d) :git false})))
 
 (defn find-agent
   "[entry folder how] for place `pl` (folder-place) among `entries`: the

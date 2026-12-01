@@ -311,6 +311,16 @@
       (str "/" (str/join "/" (concat m (drop (count t) p))))
       path)))
 
+(defn claude-worktree-home
+  "The repo folder above `path` when it lies in or at a Claude Code worktree
+   `<repo>/.claude/worktrees/<name>`, for when git can't say (the worktree
+   was removed); `path` itself otherwise."
+  [path]
+  (let [segs (path-segments path)
+        i (first (keep-indexed (fn [i [a b c]] (when (and (= a ".claude") (= b "worktrees") c) i))
+                               (partition 3 1 segs)))]
+    (if (and i (pos? i)) (str "/" (str/join "/" (take i segs))) path)))
+
 (defn trusted?
   "Whether Claude Code trusts the first folder of `chain` (folder-chain's):
    its own trust, else that of the nearest folder above it that has any,
