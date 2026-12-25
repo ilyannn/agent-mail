@@ -343,7 +343,8 @@ public struct ThreadSummary: Sendable, Equatable, Hashable, Identifiable, Decoda
     public var unreadBy: [String: Int]
     public var participants: [String]
     /// Who the thread passed through (core/flow): its senders in written
-    /// order, repeats collapsed, then the owner when it isn't the last sender.
+    /// order, repeats collapsed, each followed by those it wrote to who never
+    /// wrote themselves, then the owner of an open thread when it isn't last.
     /// Empty from a CLI that predates the field; see `shownFlow`.
     public var flow: [String]
     /// Seconds an open thread has waited on its owner; nil once closed.

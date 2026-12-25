@@ -313,7 +313,7 @@
       (is (= ["a" "b" "c"] (core/participants open-th)))
       (is (= ["a" "user"] (core/participants to-user)))
       (is (= [] (core/participants empty-th))))
-    (testing "flow: senders in written order, repeats collapsed, then the owner when it isn't the last sender"
+    (testing "flow: senders in written order, repeats collapsed, with recipients who never wrote, then the owner when it isn't last"
       (let [fl #(core/flow (core/thread-state meta "f" %))]
         (is (= ["a" "b"] (fl [(msg 0 "a" "b")])) "a wrote: b's turn")
         (is (= ["a" "b" "a"] (fl [(msg 0 "a" "b") (msg 1 "b" "a")])) "b answered: a's turn again")
@@ -321,7 +321,13 @@
         (is (= ["a" "b"] (fl [(msg 0 "a" "b") (msg 1 "a" "b")])) "a wrote twice: one a")
         (is (= ["a"] (fl [(msg 0 "a" "a")])) "the owner is the last sender: not repeated")
         (is (= ["a" "b" "c" "b"] (core/flow open-th)))
-        (is (= ["a" "b"] (core/flow closed-th)) "closed: the senders only, nobody's turn is left")
+        (is (= ["a" "b"] (core/flow closed-th)) "closed: nobody's turn is left")
+        (is (= ["a" "b" "user"] (fl [(msg 0 "a" "b") (msg 1 "b" "user") (msg 2 "b" "a" :status "done")]))
+            "b told the user, who never answered, then closed: the user is in it")
+        (is (= ["a" "b" "user" "a"] (fl [(msg 0 "a" "b") (msg 1 "b" "user") (msg 2 "b" "a")]))
+            "the same, still open: a's turn")
+        (is (= ["a" "b" "c"] (fl [(msg 0 "a" "b") (msg 1 "a" "c")])) "a turned to c before b wrote")
+        (is (= ["a" "b"] (fl [(msg 0 "a" "b") (msg 1 "a" "b" :status "done")])) "a closed it unanswered")
         (is (= [] (core/flow empty-th)) "no messages: no flow")))
     (testing "summary: the thread without its messages, with its flow"
       (is (= (-> open-th (dissoc :msgs) (assoc :flow ["a" "b" "c" "b"])) (core/summary open-th)))

@@ -530,14 +530,19 @@
 
 (defn flow
   "Who the thread has passed through: the senders of its messages in written
-   order, consecutive repeats collapsed, then, while the thread is open, the
-   owner when it differs from the last sender. A wrote to B, B's turn: [A B];
-   B answered: [A B A]; B handed on to C: [A B C]; closed by B: [A B], since
-   nobody's turn is left. [] for a thread without messages."
+   order, consecutive repeats collapsed, each followed by those it wrote to
+   who never wrote themselves, then, while the thread is open, the owner when
+   it differs from the last name. A wrote to B, B's turn: [A B]; B answered:
+   [A B A]; B handed on to C: [A B C]; closed by B: [A B], since nobody's
+   turn is left; B told C, then closed: [A B C], though C never answered. []
+   for a thread without messages."
   [th]
-  (let [senders (vec (dedupe (keep :from (:msgs th))))
+  (let [msgs (filter :from (:msgs th))
+        wrote? (set (map :from msgs))
+        names (into [] (mapcat (fn [run] (cons (:from (first run)) (distinct (remove wrote? (keep :to run))))))
+                    (partition-by :from msgs))
         owner (:owner th)]
-    (cond-> senders (and (= "open" (:status th)) owner (not= owner (peek senders))) (conj owner))))
+    (cond-> names (and (= "open" (:status th)) owner (not= owner (peek names))) (conj owner))))
 
 (defn summary
   "A thread without its messages, with its flow (list --json, status --json)."
