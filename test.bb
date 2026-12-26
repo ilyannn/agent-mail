@@ -2567,7 +2567,7 @@
             (testing "it shows up"
               (json! "agents.json" [entry peer])
               (registry! cfg me {:pid me :sessionId full :messagingSocketPath (:path sess) :status "busy" :statusUpdatedAt 1 :kind "bg"})
-              (registry! cfg other-pid {:pid other-pid :sessionId (:sessionId peer) :status "idle" :statusUpdatedAt 1 :kind "interactive"})
+              (registry! cfg other-pid (assoc (select-keys peer [:sessionId :cwd :name]) :pid other-pid :status "idle" :statusUpdatedAt 1 :kind "interactive"))
               (is (str/includes? (:err (serve)) "up \"📫 infra #1\" (deadbeef)"))
               (is (= ["live" full] ((juxt :state :session-id) (get-in (memory) [:sessions "deadbeef"])))))
             (testing "a message in a thread the session wrote in is posted into it"
@@ -2836,6 +2836,55 @@
               (registry! cfg me {:pid me :sessionId full :status status :kind "bg"
                                  :statusUpdatedAt (or since (System/currentTimeMillis))})
               (serve))}))
+
+(deftest who-here-in-a-sandbox
+  ;; Claude Code's Bash sandbox: `claude agents` prints [] with exit 0, and
+  ;; only $TMPDIR is writable.
+  (with-store
+    (with-dir [d]
+      (let [{:keys [env full json!]} (serve-rig d)
+            cfg (get env "CLAUDE_CONFIG_DIR")
+            infra (str (fs/create-dirs (fs/path d "infra")))
+            me (.pid (java.lang.ProcessHandle/current))
+            other-pid (.pid (.get (.parent (java.lang.ProcessHandle/current))))
+            env (assoc env "CLAUDE_CODE_SESSION_ID" full)
+            here (fn [& [more]] (am {:dir infra :env (merge env more)} "who" "--here"))
+            mine {:pid me :sessionId full :cwd infra :name "mine" :kind "interactive" :status "busy"}
+            other {:pid other-pid :sessionId "0badcafe-1111-4222-8333-444455556666" :cwd infra :name "other" :kind "bg" :status "idle"}
+            also (str "Also working in this folder: \"other\" (background, idle). " core/coordinate-sentence)
+            nobody "No other session works in this folder."
+            says (fn [r] [(:exit r) (str/trim (:out r))])]
+        (testing "no list has the caller: it can't tell, and says what to do"
+          (let [r (here)]
+            (is (= [1 ""] (says r)))
+            (is (str/starts-with? (:err r) "agent-mail: can't tell who else works in this folder"))
+            (is (str/includes? (:err r) "rerun this command with the sandbox disabled"))))
+        (testing "claude agents has the caller: its list counts"
+          (json! "agents.json" [mine])
+          (is (= [0 nobody] (says (here))))
+          (json! "agents.json" [mine other])
+          (is (= [0 also] (says (here))))
+          (json! "agents.json" []))
+        (testing "claude's output goes to files in $TMPDIR; without a usable one it still runs"
+          (let [tmp (str (fs/create-dirs (fs/path d "tmp")))
+                claude (script! tmp "claude" (str "ls '" tmp "' > '" d "/seen'\nexec '" (get env "AGENT_MAIL_CLAUDE") "' \"$@\""))]
+            (json! "agents.json" [mine])
+            (is (= [0 nobody] (says (here {"TMPDIR" tmp "AGENT_MAIL_CLAUDE" claude}))))
+            (is (= 2 (count (re-seq #"agent-mail-claude" (slurp (str (fs/path d "seen")))))))
+            (is (= ["claude"] (map fs/file-name (fs/list-dir tmp))) "and are removed")
+            (is (= [0 nobody] (says (here {"TMPDIR" (str (fs/path d "missing"))}))))
+            (json! "agents.json" [])))
+        (testing "the registry has another session here but not the caller: that one is named"
+          (registry! cfg other-pid other)
+          (is (= [0 also] (says (here)))))
+        (testing "the registry has the caller: it answers, and claude isn't run"
+          (registry! cfg me mine)
+          (fs/delete-if-exists (fs/path d "claude.log"))
+          (is (= [0 also] (says (here))))
+          (registry! cfg other-pid (assoc other :cwd d))
+          (is (= [0 nobody] (says (here))))
+          (is (= [0 nobody] (says (here {"CLAUDE_CODE_SESSION_ID" "" "CLAUDE_PID" (str me)}))) "known by its pid")
+          (is (not (fs/exists? (fs/path d "claude.log")))))))))
 
 (deftest serve-lands-what-its-sessions-push
   (with-store

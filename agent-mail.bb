@@ -978,6 +978,15 @@
     (into [sh "-c" "exec \"$@\"" "zsh" bin] args)
     (into [bin] args)))
 
+(defn- temp-file
+  "A new empty file for a command's output: in $TMPDIR when that is a
+   folder, else in the JVM's own temporary folder. On macOS the JVM ignores
+   TMPDIR, and Claude Code's Bash sandbox lets commands write only there."
+  []
+  (let [d (System/getenv "TMPDIR")]
+    (fs/create-temp-file (cond-> {:prefix "agent-mail-claude"}
+                           (and (not (str/blank? d)) (fs/directory? d)) (assoc :dir d)))))
+
 (defn run-claude!
   "Runs claude ARGS… in `dir` (see claude-command), {:exit :out :err}:
    output goes through files, so a background service that inherits it
@@ -985,18 +994,19 @@
    Exit 127 when there is no claude; never throws."
   [{:keys [dir timeout-ms] :or {timeout-ms 60000}} & args]
   (if-let [bin (claude-bin)]
-    (let [out (fs/create-temp-file {:prefix "agent-mail-claude"})
-          err (fs/create-temp-file {:prefix "agent-mail-claude"})]
-      (try
-        (let [proc (apply p/process {:dir (some-> dir str) :env (claude-env) :in ""
-                                     :out :write :out-file (fs/file out) :err :write :err-file (fs/file err)}
-                          (claude-command bin (map str args)))
-              r (deref proc timeout-ms nil)]
-          (when-not r (p/destroy proc))
-          {:exit (if r (:exit r) 124) :out (slurp (str out))
-           :err (str (slurp (str err)) (when-not r (str "\ntimed out after " (quot timeout-ms 1000) "s")))})
-        (catch Exception e {:exit 127 :out "" :err (str (ex-message e))})
-        (finally (fs/delete-if-exists out) (fs/delete-if-exists err))))
+    (try
+      (let [out (temp-file)
+            err (temp-file)]
+        (try
+          (let [proc (apply p/process {:dir (some-> dir str) :env (claude-env) :in ""
+                                       :out :write :out-file (fs/file out) :err :write :err-file (fs/file err)}
+                            (claude-command bin (map str args)))
+                r (deref proc timeout-ms nil)]
+            (when-not r (p/destroy proc))
+            {:exit (if r (:exit r) 124) :out (slurp (str out))
+             :err (str (slurp (str err)) (when-not r (str "\ntimed out after " (quot timeout-ms 1000) "s")))})
+          (finally (fs/delete-if-exists out) (fs/delete-if-exists err))))
+      (catch Exception e {:exit 127 :out "" :err (str (ex-message e))}))
     {:exit 127 :out "" :err "claude not found (AGENT_MAIL_CLAUDE names it)"}))
 
 (defn claude-agents
@@ -1508,12 +1518,27 @@
   "The also-line for the caller's folder (its repo's main worktree, else
    the current directory): the other Claude Code sessions working there,
    as serve names them to the sessions it posts to, with the subject of
-   the thread serve started each for."
+   the thread serve started each for. They come from Claude Code's registry
+   files, and from `claude agents` only when those don't list the caller's
+   own session: in Claude Code's Bash sandbox it can't see other processes
+   and prints an empty list. That nobody else is here is believed only of a
+   list that has the caller in it; without one, a refusal says so."
   []
   (let [dir (real-dir (or (some-> (repo-root) str) (str (fs/absolutize "."))))
-        {:keys [sessions error]} (claude-agents false)]
-    (when error (fail error))
-    (println (core/also-line dir (live-sessions sessions) (serve-memory) (System/getenv "CLAUDE_CODE_SESSION_ID")
+        pid (claude-pid)
+        sid (not-empty (System/getenv "CLAUDE_CODE_SESSION_ID"))
+        me #(core/caller-session % pid sid)
+        in-session? (or pid sid)
+        complete? #(if in-session? (me %) (seq %))
+        registry (live-sessions (registry-sessions))
+        {:keys [sessions error]} (when-not (complete? registry) (claude-agents false))
+        live (into registry (remove #(core/find-session registry (:id %))) (live-sessions sessions))
+        exclude (or (:id (me live)) sid)]
+    (when-not (or (complete? live) (seq (core/other-sessions dir live exclude)))
+      (cond error (fail error)
+            in-session? (fail "can't tell who else works in this folder: Claude Code's list of sessions lacks even this one."
+                              "A sandbox can cause that: rerun this command with the sandbox disabled.")))
+    (println (core/also-line dir live (serve-memory) exclude
                              (into {} (map (juxt :id :subject)) (all-threads))))))
 
 (defn cmd-who
@@ -2386,7 +2411,8 @@
                                               one kept says what of it is unlanded), then
                                               the postmaster's open notices
   agent-mail who --here                       the other Claude Code sessions working in this
-                                              folder, by the names SendMessage takes
+                                              folder, by the names SendMessage takes; exits 1
+                                              when it can't tell (a sandbox may hide them)
   agent-mail agents [--json]                  the agent directory: each agent's folder, whether
                                               it is on call, and its summary (else the first
                                               paragraph of the folder's CLAUDE.md, or of the

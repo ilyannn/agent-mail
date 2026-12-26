@@ -765,6 +765,20 @@
 
 (defn background? [s] (contains? #{"background" "bg"} (:kind s)))
 
+(defn kind-name
+  "The kind of session `s` as `claude agents` says it: Claude Code's registry
+   has \"bg\" for its \"background\"."
+  [s]
+  (if (background? s) "background" (:kind s)))
+
+(defn caller-session
+  "The entry of `sessions` for the session a command runs in, known by its
+   process id `pid` or its session id `sid` (either may be nil); nil when it
+   is not among them."
+  [sessions pid sid]
+  (or (when pid (some #(when (= pid (:pid %)) %) sessions))
+      (find-session sessions sid)))
+
 (defn inside?
   "Whether directory `path` is `dir` or below it."
   [path dir]
@@ -885,7 +899,7 @@
    the one SendMessage reaches the session by; the short id without one."
   [s]
   (str "\"" (if (str/blank? (:name s)) (:id s) (:name s)) "\" ("
-       (str/join ", " (remove nil? [(:kind s) (activity s)
+       (str/join ", " (remove nil? [(kind-name s) (activity s)
                                     (when (and (:ours s) (:number s))
                                       (str "thread #" (:number s)
                                            (when-not (str/blank? (:subject s))
@@ -899,6 +913,12 @@
    sessions coordinate with each other directly."
   "If your work affects theirs (the same files, a push to the branch they work on), tell them with SendMessage and let them decide.")
 
+(defn other-sessions
+  "The sessions of `live` whose folder is `dir` or below it, other than
+   session `exclude`."
+  [dir live exclude]
+  (filter #(and (inside? (:cwd %) dir) (not= (:id %) (short-id exclude))) live))
+
 (defn also-line
   "The also-line: the running sessions (`live`) whose folder is `dir` or
    below it (worktrees under .claude/worktrees too), other than session
@@ -910,8 +930,7 @@
   ([dir live memory exclude] (also-line dir live memory exclude {}))
   ([dir live memory exclude subjects]
    (let [ours (into {} (for [[k s] (:sessions memory) :when (:ours s)] [k s]))
-         others (for [s live
-                      :when (and (inside? (:cwd s) dir) (not= (:id s) (short-id exclude)))
+         others (for [s (other-sessions dir live exclude)
                       :let [o (ours (:id s))]]
                   (cond-> s o (assoc :ours true :number (:number o) :subject (get subjects (:thread o)))))]
      (if (seq others)
@@ -1599,7 +1618,7 @@
                  (when-let [[e] (some-> (:cwd s) folder-chain (as-> chain (find-entry es chain (constantly nil))))]
                    [(:name e) (into {} (remove (comp nil? val))
                                     {:id (:id s) :name (:name s)
-                                     :kind (if (background? s) "background" (:kind s))
+                                     :kind (kind-name s)
                                      :activity (activity (assoc s :state "live"))})])))
          (group-by first)
          (into {} (map (fn [[agent xs]] [agent (vec (sort-by (juxt #(str (:name %)) :id) (map second xs)))]))))))
